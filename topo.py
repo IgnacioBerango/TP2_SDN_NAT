@@ -38,8 +38,16 @@ class NATTopo(Topo):
         h2 = self.addHost('h2', ip='192.168.1.2/24', mac='00:00:00:00:00:02',
                           defaultRoute='via 192.168.1.254')
 
+        h3 = self.addHost('h3', ip='192.168.1.3/24', mac='00:00:00:00:00:03',
+                          defaultRoute='via 192.168.1.254')
+
+        h4 = self.addHost('h4', ip='192.168.1.4/24', mac='00:00:00:00:00:04',
+                          defaultRoute='via 192.168.1.254')
+
         self.addLink(h1, s1)
         self.addLink(h2, s1)
+        self.addLink(h3, s1)
+        self.addLink(h4, s1)
 
 
 def run():
@@ -59,9 +67,21 @@ def run():
     s1.cmd("sysctl -w net.ipv6.conf.default.disable_ipv6=1")
     s1.cmd("sysctl -w net.ipv6.conf.lo.disable_ipv6=1")
 
-    # Entradas ARP para debug (TODO: Usar Protocolo ARP)
+    # TODO: Eliminar, pero es necesario para que haya conexión mientras los
+    # hosts no tienen ARP dinámico.
     net.get('h1').setARP('200.0.0.254', '00:00:00:aa:aa:aa')
-    net.get('h2').setARP('192.168.1.254', '00:00:00:bb:bb:bb')
+
+    hosts_privados = []
+    for host in net.hosts:
+        if host.name != 'h1':
+            hosts_privados.append(host)
+
+    for host in hosts_privados:
+        host.setARP('192.168.1.254', '00:00:00:bb:bb:bb')
+
+        for otro in hosts_privados:
+            if otro != host:
+                host.setARP(otro.IP(), otro.MAC())
 
     CLI(net)
     net.stop()
