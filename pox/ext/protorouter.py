@@ -59,15 +59,12 @@ class ProtoRouter(object):
             YELLOW, f"RECIBIDO: {ip_pkt.srcip} → {ip_pkt.dstip} | "
             f"MAC: {packet.src} → {packet.dst} | In Port: {in_port}")
 
-        # Dejé hardcodeados los macs conocidos, esto se debería resolver con ARP.
         if ip_pkt.srcip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK) and \
                 ip_pkt.dstip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):
             mac_destino, puerto_destino = HOSTS_PRIVADOS[ip_pkt.dstip]
 
             fm = of.ofp_flow_mod()
-            fm.idle_timeout = 10
             fm.match.dl_type = 0x800
-            fm.match.nw_src = ip_pkt.srcip
             fm.match.nw_dst = ip_pkt.dstip
             fm.actions.append(of.ofp_action_output(port=puerto_destino))
             self.connection.send(fm)
@@ -75,7 +72,7 @@ class ProtoRouter(object):
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
             msg.actions.append(of.ofp_action_output(port=puerto_destino))
-            log_color(CYAN, f"LOCAL: {ip_pkt.srcip} → {ip_pkt.dstip} | Out Port: {puerto_destino}")
+            log_color(CYAN, f"LOCAL: {ip_pkt.srcip} → {ip_pkt.dstip} | MAC: {packet.src} → {mac_destino} | Out Port: {puerto_destino}")
             self.connection.send(msg)
 
         elif ip_pkt.srcip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):
