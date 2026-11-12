@@ -138,15 +138,17 @@ class ProtoRouter(object):
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
             fm.idle_timeout = 10
-
             # Filtro (Saliente)
             fm.match.nw_src = ip_pkt.srcip
+            fm.match.nw_dst = ip_pkt.dstip
             fm.match.dl_type = 0x800  # IPv4
             fm.match.in_port = in_port
+            fm.match.protocol = ip_pkt.protocol # Matchea con el protocolo
 
             # Acción (Saliente)
             fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
             fm.actions.append(of.ofp_action_dl_addr.set_dst(H1_MAC))
+            # fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP))
             fm.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
             self.connection.send(fm)
 
