@@ -170,6 +170,7 @@ class ProtoRouter(object):
 
             # Reenviar paquete actual con MACs actualizadas (Los posteriores pasan por flujo)
             packet.src = PUBLIC_MAC
+            packet.payload.srcip = PUBLIC_IP # Agregamos la dirección IP del router al paquete TODO: actualizarlo en actions
             packet.dst = H1_MAC
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
