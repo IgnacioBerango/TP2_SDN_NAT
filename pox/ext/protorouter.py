@@ -169,7 +169,7 @@ class ProtoRouter(object):
             # Filtro (Saliente)
             fm.match.dl_type = 0x800  # IPv4
             fm.match.in_port = in_port
-            fm.match.protocol = ip_pkt.protocol # Matchea con el protocolo
+            fm.match.nw_proto = ip_pkt.protocol # Matchea con el protocolo
             fm.match.nw_src = ip_pkt.srcip
             fm.match.nw_dst = ip_pkt.dstip
             fm.match.tp_src = tp_segment.srcport
@@ -192,7 +192,7 @@ class ProtoRouter(object):
             # Filtro (Entrante)
             fm_back.match.dl_type = 0x800  # IPv4
             fm_back.match.in_port = PUBLIC_PORT
-            fm_back.match.protocol = ip_pkt.protocol
+            fm_back.match.nw_proto = ip_pkt.protocol
             fm_back.match.nw_src = ip_pkt.dstip
             fm_back.match.nw_dst = PUBLIC_IP
             fm_back.match.tp_src = tp_segment.dstport
@@ -202,8 +202,8 @@ class ProtoRouter(object):
             fm_back.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
             fm_back.actions.append(of.ofp_action_dl_addr.set_dst(packet.src))
 
-            fm_back.actions.append(of.ofp_action.nw_addr.set_dst(ip_pkt.srcip)) # obtener de tabla?
-            fm_back.actions.append(of.ofp_action.tp_port.set_dst(tp_segment.srcport)) # obtener de tabla?
+            fm_back.actions.append(of.ofp_action_nw_addr.set_dst(ip_pkt.srcip)) # obtener de tabla?
+            fm_back.actions.append(of.ofp_action_tp_port.set_dst(tp_segment.srcport)) # obtener de tabla?
 
             fm_back.actions.append(of.ofp_action_output(port=in_port))
 
