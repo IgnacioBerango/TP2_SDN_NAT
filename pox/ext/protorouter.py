@@ -40,6 +40,11 @@ class ProtoRouter(object):
     def __init__(self, connection):
         self.connection = connection
         self.arp_table = {} # (IP de interfaz del NAT, IP del vecino) -> (MAC del vecino, puerto).
+
+        self.nat_table_out = {} # para saliente (h a s)
+        self.nat_table_in = {} # para entrante (s a h)
+        self.used_nat_ports = set()
+        
         connection.addListeners(self)
 
     def _handle_PacketIn(self, event):
@@ -135,20 +140,48 @@ class ProtoRouter(object):
 
             log_color(GREEN, f"MATCH: {ip_pkt.srcip} pertenece a la red privada {PRIVATE_SUBNET}/{PRIVATE_MASK}")
 
+            # este chequeo podríamos moverlo al 'elif' como condición si después queremos permitir el uso de ping en otro if
+            if ip_pkt.protocol != ip_pkt.TCP_PROTOCOL and ip_pkt.protocol != ip_pkt.UDP_PROTOCOL:
+                return
+
+            tp_segment = ip_pkt.payload
+            # TODO:
+            # paquete en buffer, mando ARP Request y espero ARP reply si no conozco la MAC del servidor
+            # si la conozco:
+            #
+            # me fijo en tabla NAT si hay una regla de traducción para este flujo, si no está la creo, si está uso los datos
+            # (asumo por alguna particularidad puede pasar que entre un paquete que ya tiene entrada)
+            if (ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport) not in self.nat_table_out:
+                self.nat_table_out[(ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport)] = (PUBLIC_IP, 30000)
+                                                                                                      #####
+                                                                                                      #OJO
+                self.nat_table_in[(ip_pkt.protocol, PUBLIC_IP, 30000)] = (ip_pkt.srcip, tp_segment.srcport)
+                                                               #####
+                                                               #OJO
+            
+            # TODO: sistema para chequear asignación de puertos, imagino set de los que están en uso, agarro uno del rango y sin usar
+            # -> incluye forma de identificar cuando: se libera un flujo -> se libera una entrada -> se libera un puerto
+
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
             fm.idle_timeout = 10
+
             # Filtro (Saliente)
-            fm.match.nw_src = ip_pkt.srcip
-            fm.match.nw_dst = ip_pkt.dstip
             fm.match.dl_type = 0x800  # IPv4
             fm.match.in_port = in_port
             fm.match.protocol = ip_pkt.protocol # Matchea con el protocolo
+            fm.match.nw_src = ip_pkt.srcip
+            fm.match.nw_dst = ip_pkt.dstip
+            fm.match.tp_src = tp_segment.srcport
+            fm.match.tp_dst = tp_segment.dstport
 
             # Acción (Saliente)
             fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
-            fm.actions.append(of.ofp_action_dl_addr.set_dst(H1_MAC))
-            # fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP))
+            fm.actions.append(of.ofp_action_dl_addr.set_dst(H1_MAC)) # TODO: usar MAC dinámica
+
+            fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP)) # TODO: obtener de tabla
+            fm.actions.append(of.ofp_action_tp_port.set_src(30000)) # TODO: obtener de tabla
+            
             fm.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
             self.connection.send(fm)
 
@@ -157,21 +190,34 @@ class ProtoRouter(object):
             fm_back.idle_timeout = 10
 
             # Filtro (Entrante)
-            fm_back.match.nw_src = ip_pkt.dstip
-            fm_back.match.nw_dst = ip_pkt.srcip
             fm_back.match.dl_type = 0x800  # IPv4
             fm_back.match.in_port = PUBLIC_PORT
+            fm_back.match.protocol = ip_pkt.protocol
+            fm_back.match.nw_src = ip_pkt.dstip
+            fm_back.match.nw_dst = PUBLIC_IP
+            fm_back.match.tp_src = tp_segment.dstport
+            fm_back.match.tp_dst = 30000 # TODO: obtener de tabla
 
             # Acción (Entrante)
             fm_back.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
             fm_back.actions.append(of.ofp_action_dl_addr.set_dst(packet.src))
+
+            fm_back.actions.append(of.ofp_action.nw_addr.set_dst(ip_pkt.srcip)) # obtener de tabla?
+            fm_back.actions.append(of.ofp_action.tp_port.set_dst(tp_segment.srcport)) # obtener de tabla?
+
             fm_back.actions.append(of.ofp_action_output(port=in_port))
+
             self.connection.send(fm_back)
+
 
             # Reenviar paquete actual con MACs actualizadas (Los posteriores pasan por flujo)
             packet.src = PUBLIC_MAC
-            packet.payload.srcip = PUBLIC_IP # Agregamos la dirección IP del router al paquete TODO: actualizarlo en actions
-            packet.dst = H1_MAC
+            packet.payload.srcip = PUBLIC_IP # Agregamos la dirección IP del router al paquete
+            packet.dst = H1_MAC # TODO: usar MAC dinámica
+
+            # TODO: mismo procedimiento que las actions del flujo saliente
+            packet.payload.payload.srcport = 30000 #TODO: usar la tabla
+
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
             msg.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
