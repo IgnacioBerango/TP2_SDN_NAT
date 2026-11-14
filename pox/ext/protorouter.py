@@ -1,4 +1,5 @@
 # Import some POX stuff
+from ext.nat import Nat
 from pox.core import core                       # Main POX object
 import pox.openflow.libopenflow_01 as of        # OpenFlow 1.0 library
 from pox.lib.addresses import EthAddr, IPAddr   # Address types
@@ -41,8 +42,7 @@ class ProtoRouter(object):
         self.connection = connection
         self.arp_table = {} # (IP de interfaz del NAT, IP del vecino) -> (MAC del vecino, puerto).
 
-        self.nat_table_out = {} # para saliente (h a s)
-        self.nat_table_in = {} # para entrante (s a h)
+        self.nat = Nat(PUBLIC_IP) # para saliente (h a s)
         self.used_nat_ports = set()
         
         connection.addListeners(self)
@@ -151,14 +151,10 @@ class ProtoRouter(object):
             #
             # me fijo en tabla NAT si hay una regla de traducción para este flujo, si no está la creo, si está uso los datos
             # (asumo por alguna particularidad puede pasar que entre un paquete que ya tiene entrada)
-            if (ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport) not in self.nat_table_out:
-                self.nat_table_out[(ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport)] = (PUBLIC_IP, 30000)
-                                                                                                      #####
-                                                                                                      #OJO
-                self.nat_table_in[(ip_pkt.protocol, PUBLIC_IP, 30000)] = (ip_pkt.srcip, tp_segment.srcport)
-                                                               #####
-                                                               #OJO
-            
+            flow_key = (ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport)
+            if flow_key not in self.nat:
+                self.nat.create_table_entry(flow_key)
+
             # TODO: sistema para chequear asignación de puertos, imagino set de los que están en uso, agarro uno del rango y sin usar
             # -> incluye forma de identificar cuando: se libera un flujo -> se libera una entrada -> se libera un puerto
 
@@ -179,8 +175,9 @@ class ProtoRouter(object):
             fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
             fm.actions.append(of.ofp_action_dl_addr.set_dst(H1_MAC)) # TODO: usar MAC dinámica
 
-            fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP)) # TODO: obtener de tabla
-            fm.actions.append(of.ofp_action_tp_port.set_src(30000)) # TODO: obtener de tabla
+            fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP))
+            tp_public_port = self.nat.get_router_port(flow_key)
+            fm.actions.append(of.ofp_action_tp_port.set_src(tp_public_port))
             
             fm.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
             self.connection.send(fm)
@@ -196,7 +193,7 @@ class ProtoRouter(object):
             fm_back.match.nw_src = ip_pkt.dstip
             fm_back.match.nw_dst = PUBLIC_IP
             fm_back.match.tp_src = tp_segment.dstport
-            fm_back.match.tp_dst = 30000 # TODO: obtener de tabla
+            fm_back.match.tp_dst = tp_public_port
 
             # Acción (Entrante)
             fm_back.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
@@ -216,7 +213,7 @@ class ProtoRouter(object):
             packet.dst = H1_MAC # TODO: usar MAC dinámica
 
             # TODO: mismo procedimiento que las actions del flujo saliente
-            packet.payload.payload.srcport = 30000 #TODO: usar la tabla
+            packet.payload.payload.srcport = tp_public_port
 
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
