@@ -22,3 +22,10 @@ class Nat(object):
         port = self.total_ports.pop()
         self.used_ports.add(port)
         return port
+
+    def get_router_port(self, flow_key):
+        return self.table_out[flow_key][1]
+
+    def __contains__(self, flow_key):
+        return flow_key in self.table_out
+
