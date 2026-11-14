@@ -1,2 +1,24 @@
+MIN_NUM_PORT = 1024
+MAX_NUM_PORT = 65535
+
 class Nat(object):
-    def __init__(self):
+    def __init__(self, ip_router):
+        self.ip_router = ip_router
+        self.table_out = {}
+        self.table_in = {}
+        self.total_ports = set(list(range(MIN_NUM_PORT, MAX_NUM_PORT)))
+        self.used_ports = set()
+
+    def create_table_entry(self, flow_key):
+        protocol, srcip, srcport = flow_key
+        available_port = self._get_available_port()
+        self.table_out[flow_key] = (self.ip_router, available_port)
+        self.table_in[(protocol, self.ip_router, available_port)] = (srcip, srcport)
+
+    def _get_available_port(self):
+        if len(self.used_ports) > MAX_NUM_PORT - MIN_NUM_PORT:
+            return None # Que hacemos acá?
+
+        port = self.total_ports.pop()
+        self.used_ports.add(port)
+        return port
