@@ -10,6 +10,7 @@ log = core.getLogger()
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
+VIOLET = "\033[35m"
 CYAN = "\033[36m"
 RESET = "\033[0m"
 
@@ -46,6 +47,7 @@ class ProtoRouter(object):
         self.used_nat_ports = set()
         
         connection.addListeners(self)
+        connection.addListenerByName("FlowRemoved", self._handle_lost)
 
     def _handle_PacketIn(self, event):
         if not event.parsed.parsed:
@@ -161,6 +163,7 @@ class ProtoRouter(object):
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
             fm.idle_timeout = 10
+            fm.flags = of.OFPFF_SEND_FLOW_REM
 
             # Filtro (Saliente)
             fm.match.dl_type = 0x800  # IPv4
@@ -223,6 +226,12 @@ class ProtoRouter(object):
 
         else:
             log_color(RED, f"NO MATCH: {ip_pkt.srcip} no pertenece a {PRIVATE_SUBNET}/{PRIVATE_MASK}")
+
+    def _handle_lost(self, event):
+        info = event.ofp.match
+        flow_key = info.nw_proto, info.nw_src, info.tp_src
+        self.nat.remove_entry(flow_key)
+        log_color(VIOLET, f"FLOW DESCONECTADO: {info.nw_proto} | {info.nw_src} | {info.tp_src}")
 
 
 def launch():
