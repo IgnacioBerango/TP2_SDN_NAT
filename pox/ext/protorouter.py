@@ -148,17 +148,14 @@ class ProtoRouter(object):
 
             tp_segment = ip_pkt.payload
             # TODO:
-            # paquete en buffer, mando ARP Request y espero ARP reply si no conozco la MAC del servidor
+            # paquete en buffer, mando ARP Request y espero ARP reply si no conozco la MAC del servidor.
             # si la conozco:
-            #
-            # me fijo en tabla NAT si hay una regla de traducción para este flujo, si no está la creo, si está uso los datos
-            # (asumo por alguna particularidad puede pasar que entre un paquete que ya tiene entrada)
+            
             flow_key = (ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport)
             if flow_key not in self.nat:
-                self.nat.create_table_entry(flow_key)
-
-            # TODO: sistema para chequear asignación de puertos, imagino set de los que están en uso, agarro uno del rango y sin usar
-            # -> incluye forma de identificar cuando: se libera un flujo -> se libera una entrada -> se libera un puerto
+                was_created = self.nat.create_table_entry(flow_key)
+                if not was_created:
+                    return
 
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
