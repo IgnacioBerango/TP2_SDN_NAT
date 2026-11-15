@@ -25,21 +25,12 @@ PUBLIC_MAC = EthAddr("00:00:00:aa:aa:aa")   # MAC del router hacia la red públi
 PRIVATE_MAC = EthAddr("00:00:00:bb:bb:bb")  # MAC del router hacia la red privada
 PUBLIC_PORT = 1                             # Puerto del switch conectado a la red pública
 
-H1_MAC = EthAddr("00:00:00:00:00:01")       # MAC del host externo (TODO: resolver mediante ARP)
-
-# TODO: Cambiar cuando tengamos la tabla ARP dinámica.
-HOSTS_PRIVADOS = {
-    IPAddr("192.168.1.2"): (EthAddr("00:00:00:00:00:02"), 2),
-    IPAddr("192.168.1.3"): (EthAddr("00:00:00:00:00:03"), 3),
-    IPAddr("192.168.1.4"): (EthAddr("00:00:00:00:00:04"), 4),
-    IPAddr("192.168.1.5"): (EthAddr("00:00:00:00:00:05"), 5),
-}
-
 
 class ProtoRouter(object):
     def __init__(self, connection):
         self.connection = connection
         self.arp_table = {} # (IP de interfaz del NAT, IP del vecino) -> (MAC del vecino, puerto).
+        self.pending = {}   # (IP de interfaz del NAT, IP a resolver) -> [eventos esperando la MAC].
         connection.addListeners(self)
 
     def _handle_PacketIn(self, event):
@@ -84,10 +75,8 @@ class ProtoRouter(object):
                 arp_pkt.prototype != arp.PROTO_TYPE_IP:
             return
 
-        # Siempre que nos llega un paquete ARP, sea reply o request, para
-        # cualquier host en la red, lo guardamos en la tabla (puede ser nueva
-        # entry, actualización o sin cambios).
         self.learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
+        self.dispatch_pending(arp_pkt.protosrc, event.port)
 
         if arp_pkt.opcode == arp.REPLY:
             # Si es para el router, ya se aprendió arriba. Si es entre hosts de
@@ -151,6 +140,49 @@ class ProtoRouter(object):
         self.connection.send(msg)
         log_color(CYAN, f"ARP REPLY ENTREGADO: {arp_pkt.protosrc} → {arp_pkt.protodst} | Out Port: {out_port}")
 
+    def send_arp_request(self, interface_ip, target_ip):
+        """El router tiene que ser capáz de hacer sus requests cuando no conoce una MAC"""
+        interface_mac = PUBLIC_MAC if interface_ip == PUBLIC_IP else PRIVATE_MAC
+
+        request = arp()
+        request.opcode = arp.REQUEST
+        request.hwsrc = interface_mac
+        request.protosrc = interface_ip
+        request.protodst = target_ip
+
+        frame = ethernet()
+        frame.type = ethernet.ARP_TYPE
+        frame.src = interface_mac
+        frame.dst = EthAddr("ff:ff:ff:ff:ff:ff")
+        frame.payload = request
+
+        if interface_ip == PUBLIC_IP:
+            out_ports = [PUBLIC_PORT]
+        else:
+            out_ports = [p for p in self.connection.ports if p != PUBLIC_PORT]
+
+        msg = of.ofp_packet_out()
+        msg.data = frame.pack()
+        for port_no in out_ports:
+            msg.actions.append(of.ofp_action_output(port=port_no))
+        self.connection.send(msg)
+        log_color(CYAN, f"ARP REQUEST ENVIADO: {interface_ip} pregunta por {target_ip} | Out Port: {out_ports}")
+
+    def resolve(self, event, interface_ip, ip):
+        """Devuelve (mac, puerto) de ip. Si no se conoce, guarda el paquete y pregunta por ARP."""
+        entry = self.arp_table.get((interface_ip, ip))
+        if entry is None:
+            self.pending.setdefault((interface_ip, ip), []).append(event)
+            self.send_arp_request(interface_ip, ip)
+        return entry
+
+    def dispatch_pending(self, ip, port):
+        """Si había paquetes esperando la MAC de ip, se vuelven a procesar."""
+        interface_ip = PUBLIC_IP if port == PUBLIC_PORT else PRIVATE_IP
+        for pendiente in self.pending.pop((interface_ip, ip), []):
+            log_color(GREEN, f"PENDIENTE DESPACHADO: {pendiente.parsed.payload.srcip} → {ip} | In Port: {pendiente.port}")
+            self.handle_ip(pendiente)
+
     def handle_ip(self, event):
         packet = event.parsed
         ip_pkt = packet.payload
@@ -162,7 +194,10 @@ class ProtoRouter(object):
 
         if ip_pkt.srcip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK) and \
                 ip_pkt.dstip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):
-            mac_destino, puerto_destino = HOSTS_PRIVADOS[ip_pkt.dstip]
+            entry = self.resolve(event, PRIVATE_IP, ip_pkt.dstip)
+            if entry is None:
+                return
+            mac_destino, puerto_destino = entry
 
             fm = of.ofp_flow_mod()
             fm.match.dl_type = 0x800
@@ -180,6 +215,13 @@ class ProtoRouter(object):
 
             log_color(GREEN, f"MATCH: {ip_pkt.srcip} pertenece a la red privada {PRIVATE_SUBNET}/{PRIVATE_MASK}")
 
+            # Los flujos necesitan la MAC del destino: si no la conocemos, se
+            # pregunta por ARP y el paquete espera en pending.
+            entry = self.resolve(event, PUBLIC_IP, ip_pkt.dstip)
+            if entry is None:
+                return
+            mac_destino, _ = entry
+
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
             fm.idle_timeout = 10
@@ -191,7 +233,7 @@ class ProtoRouter(object):
 
             # Acción (Saliente)
             fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
-            fm.actions.append(of.ofp_action_dl_addr.set_dst(H1_MAC))
+            fm.actions.append(of.ofp_action_dl_addr.set_dst(mac_destino))
             fm.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
             self.connection.send(fm)
 
@@ -213,11 +255,11 @@ class ProtoRouter(object):
 
             # Reenviar paquete actual con MACs actualizadas (Los posteriores pasan por flujo)
             packet.src = PUBLIC_MAC
-            packet.dst = H1_MAC
+            packet.dst = mac_destino
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
             msg.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
-            log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} → {ip_pkt.dstip} | MAC: {PUBLIC_MAC} → {H1_MAC} | Out Port: {PUBLIC_PORT}")
+            log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} → {ip_pkt.dstip} | MAC: {PUBLIC_MAC} → {mac_destino} | Out Port: {PUBLIC_PORT}")
             self.connection.send(msg)
 
         else:
