@@ -228,6 +228,7 @@ class ProtoRouter(object):
 
             # Filtro (Saliente)
             fm.match.nw_src = ip_pkt.srcip
+            fm.match.nw_dst = ip_pkt.dstip
             fm.match.dl_type = 0x800  # IPv4
             fm.match.in_port = in_port
 
