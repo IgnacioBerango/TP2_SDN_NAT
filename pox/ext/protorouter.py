@@ -60,8 +60,20 @@ class ProtoRouter(object):
             return
 
         interface_ip = PUBLIC_IP if in_port == PUBLIC_PORT else PRIVATE_IP
-        self.arp_table[(interface_ip, ip)] = (mac, in_port)
-        log_color(GREEN, f"ARP APRENDIDO: {ip} → {mac} | Interfaz: {interface_ip} | Puerto: {in_port}")
+
+        key = (interface_ip, ip)
+        nueva = (mac, in_port)
+        anterior = self.arp_table.get(key)
+        self.arp_table[key] = nueva
+
+        if anterior is None:
+            log_color(GREEN, f"ARP APRENDIDO: {ip} → {mac} | Interfaz: {interface_ip} | Puerto: {in_port}")
+        elif anterior != nueva:
+            mac_ant, puerto_ant = anterior
+            log_color(GREEN, f"ARP ACTUALIZADO: {ip} → {mac} | Puerto: {in_port} "
+                             f"(antes: {mac_ant} | Puerto: {puerto_ant})")
+        else:
+            log.debug(f"ARP sin cambios: {ip} → {mac} | Puerto: {in_port}")
 
     def handle_arp(self, event):
         arp_pkt = event.parsed.payload
@@ -72,8 +84,16 @@ class ProtoRouter(object):
                 arp_pkt.prototype != arp.PROTO_TYPE_IP:
             return
 
+        # Siempre que nos llega un paquete ARP, sea reply o request, para
+        # cualquier host en la red, lo guardamos en la tabla (puede ser nueva
+        # entry, actualización o sin cambios).
+        self.learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
+
         if arp_pkt.opcode == arp.REPLY:
-            self.learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
+            # Si es para el router, ya se aprendió arriba. Si es entre hosts de
+            # la LAN, se lo entregamos al host que hizo la consulta.
+            if arp_pkt.protodst not in (PRIVATE_IP, PUBLIC_IP) and event.port != PUBLIC_PORT:
+                self.forward_reply(event, arp_pkt)
             return
         if arp_pkt.opcode != arp.REQUEST:
             return
@@ -83,8 +103,12 @@ class ProtoRouter(object):
         else:
             interface_ip, interface_mac = PRIVATE_IP, PRIVATE_MAC
 
-        # Solo anunciamos la IP propia del lado donde llegó la consulta.
+        # En caso de que el paquete ARP no esté destinado al switch, entonces
+        # solo hacemos FLOOD interno a los demás hosts de la LAN para que ellos
+        # mismos lo manejen.
         if arp_pkt.protodst != interface_ip:
+            if event.port != PUBLIC_PORT:
+                self.forward_request(event, arp_pkt)
             return
 
         reply = arp()
@@ -105,6 +129,27 @@ class ProtoRouter(object):
         msg.actions.append(of.ofp_action_output(port=event.port))
         self.connection.send(msg)
         log_color(CYAN, f"ARP RESPUESTA: {interface_ip} → {arp_pkt.protosrc} | Puerto: {event.port}")
+
+    def forward_request(self, event, arp_pkt):
+        """Reenvía un ARP request a todos los puertos privados, salvo el de entrada."""
+        msg = of.ofp_packet_out(data=event.ofp)
+        for port_no in self.connection.ports:
+            if port_no not in (event.port, PUBLIC_PORT):
+                msg.actions.append(of.ofp_action_output(port=port_no))
+        self.connection.send(msg)
+        log_color(CYAN, f"ARP REQUEST REENVIADO: {arp_pkt.protosrc} pregunta por {arp_pkt.protodst} | In Port: {event.port}")
+
+    def forward_reply(self, event, arp_pkt):
+        """Entrega un ARP reply al puerto del host que hizo la consulta."""
+        entry = self.arp_table.get((PRIVATE_IP, arp_pkt.protodst))
+        if entry is None:
+            log_color(RED, f"[DROP] ARP reply para {arp_pkt.protodst}: no está en la tabla ARP")
+            return
+        _, out_port = entry
+        msg = of.ofp_packet_out(data=event.ofp)
+        msg.actions.append(of.ofp_action_output(port=out_port))
+        self.connection.send(msg)
+        log_color(CYAN, f"ARP REPLY ENTREGADO: {arp_pkt.protosrc} → {arp_pkt.protodst} | Out Port: {out_port}")
 
     def handle_ip(self, event):
         packet = event.parsed
