@@ -7,13 +7,17 @@ from pox.lib.packet.ethernet import ethernet
 from pox.lib.packet.arp import arp
 from pox.lib.recoco import Timer
 
-from nat_config import (
-    PRIVATE_IP,
-    PUBLIC_IP,
-    PRIVATE_MAC,
-    PUBLIC_MAC,
-    PUBLIC_PORT,
-)
+# TODO: crear archivo de configuracion para constantes.
+PRIVATE_SUBNET = IPAddr("192.168.1.0")
+PRIVATE_MASK = 24
+PRIVATE_IP = IPAddr("192.168.1.254")
+PUBLIC_IP = IPAddr("200.0.0.254")
+PRIVATE_MAC = EthAddr("00:00:00:bb:bb:bb")
+PUBLIC_MAC = EthAddr("00:00:00:aa:aa:aa")
+PUBLIC_PORT = 1
+ARP_ENTRY_TTL = 60
+ARP_REQUEST_TIMEOUT = 1
+ARP_MAX_RETRIES = 3
 
 log = core.getLogger()
 RED = "\033[31m"
@@ -23,31 +27,36 @@ CYAN = "\033[36m"
 RESET = "\033[0m"
 
 
-def log_color(color, msg):
+def _log_color(color, msg):
     log.info(f"{color}{msg}{RESET}")
 
 
-class Arp(object):
+class ArpManager(object):
     def __init__(self, connection):
         self.connection = connection
+        # (IP de interfaz del NAT, IP del vecino) -> (MAC, puerto, timestamp)
         self.table = {}
+        # IP -> {"events": [PacketIn], "retries": int, "timer": Timer}
+        self.pending = {}
 
     def handle_arp(self, event):
         arp_pkt = event.parsed.payload
         if not isinstance(arp_pkt, arp) or not arp_pkt.parsed:
             log.warning("[DROP] Paquete ARP incompleto o no reconocido.")
-            return
+            return []
         if (
             arp_pkt.hwtype != arp.HW_TYPE_ETHERNET
             or arp_pkt.prototype != arp.PROTO_TYPE_IP
         ):
-            return
+            return []
 
         if arp_pkt.opcode == arp.REPLY:
-            self.learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
-            return
+            return self._learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
         if arp_pkt.opcode != arp.REQUEST:
-            return
+            return []
+
+        # TODO: aprender tambien del emisor de un REQUEST?:
+        # self._learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
 
         if event.port == PUBLIC_PORT:
             interface_ip, interface_mac = PUBLIC_IP, PUBLIC_MAC
@@ -56,7 +65,7 @@ class Arp(object):
 
         # Solo anunciamos la IP propia del lado donde llegó la consulta.
         if arp_pkt.protodst != interface_ip:
-            return
+            return []
 
         reply = arp()
         reply.opcode = arp.REPLY
@@ -75,21 +84,149 @@ class Arp(object):
         msg.data = frame.pack()
         msg.actions.append(of.ofp_action_output(port=event.port))
         self.connection.send(msg)
-        log_color(
+        _log_color(
             CYAN,
-            f"ARP RESPUESTA: {interface_ip} → {arp_pkt.protosrc} | Puerto: {event.port}",
+            f"ARP RESPUESTA: {interface_ip} -> {arp_pkt.protosrc} | Puerto: {event.port}",
         )
+        return []
 
-    def learn_arp(self, ip, mac, in_port):
+    def resolve_mac(self, ip, event):
+        """Devuelve (mac, puerto) o encola el evento mientras resuelve la IP."""
+        if event is None:
+            raise ValueError("resolve_mac requiere el evento PacketIn pendiente")
+
+        entry = self._lookup_mac_and_port(ip)
+        if entry is not None:
+            return entry
+
+        pending = self.pending.get(ip)
+        if pending is None:
+            pending = {"events": [], "retries": 0, "timer": None}
+            self.pending[ip] = pending
+            first_request = True
+        else:
+            first_request = False
+
+        pending["events"].append(event)
+        if first_request:
+            self._send_request_and_schedule_timeout(ip)
+        return None
+
+    # ------------- Metodos privados ------------------------
+    def _learn_arp(self, ip, mac, in_port):
         """Punto de integración para registrar o actualizar un vecino ARP."""
         if ip == IPAddr("0.0.0.0") or ip in (PRIVATE_IP, PUBLIC_IP):
-            return
+            return []
 
         interface_ip = PUBLIC_IP if in_port == PUBLIC_PORT else PRIVATE_IP
 
-        self.table[(interface_ip, ip)] = (mac, in_port)
+        self.table[(interface_ip, ip)] = (mac, in_port, time.time())
 
-        log_color(
+        _log_color(
             GREEN,
-            f"ARP APRENDIDO: {ip} → {mac} | Interfaz: {interface_ip} | Puerto: {in_port}",
+            f"ARP APRENDIDO: {ip} -> {mac} | Interfaz: {interface_ip} | Puerto: {in_port}",
         )
+
+        return self._release_pending_events(ip)
+
+    def _lookup_mac_and_port(self, ip):
+        """Devuelve (mac, port) si la entrada existe y no expiró. None en caso contrario."""
+        interface_ip, _ = self._get_interface_for_ip(ip)
+        entry = self.table.get((interface_ip, ip))
+        if entry is None:
+            return None
+        mac, port, ts = entry
+        if time.time() - ts > ARP_ENTRY_TTL:
+            del self.table[(interface_ip, ip)]
+            _log_color(YELLOW, f"ARP EXPIRADO: {ip}")
+            return None
+        return mac, port
+
+    def _send_arp_request(self, ip):
+        """Arma y envía un ARP Request por la interfaz que corresponde a la ip."""
+        interface_ip, interface_mac = self._get_interface_for_ip(ip)
+
+        req = arp()
+        req.opcode = arp.REQUEST
+        req.protosrc = interface_ip
+        req.hwsrc = interface_mac
+        req.protodst = ip
+        req.hwdst = EthAddr("00:00:00:00:00:00")
+
+        frame = ethernet()
+        frame.type = ethernet.ARP_TYPE
+        frame.src = interface_mac
+        frame.dst = EthAddr("ff:ff:ff:ff:ff:ff")
+        frame.payload = req
+
+        if self._is_private_ip(ip):
+            out_ports = (
+                self._get_private_ports()
+            )  # probamos en todos los privados
+        else:
+            out_ports = [PUBLIC_PORT]
+
+        msg = of.ofp_packet_out()
+        msg.data = frame.pack()
+        for port in out_ports:
+            msg.actions.append(of.ofp_action_output(port=port))
+        self.connection.send(msg)
+        _log_color(
+            CYAN,
+            f"ARP REQUEST: quién tiene {ip}? | Desde: {interface_ip} | Puertos: {out_ports}",
+        )
+
+    def _is_private_ip(self, ip):
+        return ip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK)
+
+    def _get_interface_for_ip(self, ip):
+        """Devuelve la IP y MAC del NAT que corresponden a la red de ip."""
+        if self._is_private_ip(ip):
+            return PRIVATE_IP, PRIVATE_MAC
+        return PUBLIC_IP, PUBLIC_MAC
+
+    def _get_private_ports(self):
+        """Puertos físicos del switch que NO son el público (para el request privado).
+        TODO: validar con connection.features.ports de POX?.
+        """
+        return [
+            p.port_no
+            for p in self.connection.features.ports
+            if p.port_no < of.OFPP_MAX and p.port_no != PUBLIC_PORT
+        ]
+
+    def _release_pending_events(self, ip):
+        pending = self.pending.pop(ip, None)
+        if pending is None:
+            return []
+        if pending["timer"] is not None:
+            pending["timer"].cancel()
+        return pending["events"]
+
+    def _send_request_and_schedule_timeout(self, ip):
+        pending = self.pending[ip]
+        pending["retries"] += 1
+        self._send_arp_request(ip)
+        pending["timer"] = Timer(
+            ARP_REQUEST_TIMEOUT,
+            self._handle_resolution_timeout,
+            args=[ip],
+        )
+
+    def _handle_resolution_timeout(self, ip):
+        pending = self.pending.get(ip)
+        if pending is None:
+            return  # ya se resolvio o se descarto
+        if pending["retries"] < ARP_MAX_RETRIES:
+            _log_color(
+                YELLOW,
+                f"ARP REINTENTO {pending['retries'] + 1}/{ARP_MAX_RETRIES}: {ip}",
+            )
+            self._send_request_and_schedule_timeout(ip)
+        else:
+            _log_color(
+                RED,
+                f"ARP SIN RESPUESTA: {ip} -> "
+                f"se descartan {len(pending['events'])} pendientes",
+            )
+            del self.pending[ip]
