@@ -1,4 +1,5 @@
 # Import some POX stuff
+from ext.nat import Nat
 from pox.core import core                       # Main POX object
 import pox.openflow.libopenflow_01 as of        # OpenFlow 1.0 library
 from pox.lib.addresses import EthAddr, IPAddr   # Address types
@@ -9,6 +10,7 @@ log = core.getLogger()
 RED = "\033[31m"
 GREEN = "\033[32m"
 YELLOW = "\033[33m"
+VIOLET = "\033[35m"
 CYAN = "\033[36m"
 RESET = "\033[0m"
 
@@ -29,8 +31,12 @@ PUBLIC_PORT = 1                             # Puerto del switch conectado a la r
 class ProtoRouter(object):
     def __init__(self, connection):
         self.connection = connection
+
+        self.nat = Nat(PUBLIC_IP)
         self.arp_manager = ArpManager(connection)
+
         connection.addListeners(self)
+        connection.addListenerByName("FlowRemoved", self._handle_lost)
 
     def _handle_PacketIn(self, event):
         if not event.parsed.parsed:
@@ -77,26 +83,45 @@ class ProtoRouter(object):
 
             log_color(GREEN, f"MATCH: {ip_pkt.srcip} pertenece a la red privada {PRIVATE_SUBNET}/{PRIVATE_MASK}")
 
+            # este chequeo podríamos moverlo al 'elif' como condición si después queremos permitir el uso de ping en otro if
+            if ip_pkt.protocol != ip_pkt.TCP_PROTOCOL and ip_pkt.protocol != ip_pkt.UDP_PROTOCOL:
+                return
+
+            tp_segment = ip_pkt.payload
+
             # Los flujos necesitan la MAC del destino: si no la conocemos, se
             # pregunta por ARP y el paquete espera en pending.
             entry = self.arp_manager.resolve_mac(ip_pkt.dstip, event)
             if entry is None:
                 return
             mac_destino, _ = entry
+            
+            flow_key = (ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport)
+            if flow_key not in self.nat:
+                was_created = self.nat.create_table_entry(flow_key)
+                if not was_created:
+                    return
 
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
             fm.idle_timeout = 10
+            fm.flags = of.OFPFF_SEND_FLOW_REM
 
             # Filtro (Saliente)
-            fm.match.nw_src = ip_pkt.srcip
-            fm.match.nw_dst = ip_pkt.dstip
             fm.match.dl_type = 0x800  # IPv4
             fm.match.in_port = in_port
+            fm.match.nw_proto = ip_pkt.protocol # Matchea con el protocolo
+            fm.match.nw_src = ip_pkt.srcip
+            fm.match.nw_dst = ip_pkt.dstip
+            fm.match.tp_src = tp_segment.srcport
+            fm.match.tp_dst = tp_segment.dstport
 
             # Acción (Saliente)
             fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
             fm.actions.append(of.ofp_action_dl_addr.set_dst(mac_destino))
+            fm.actions.append(of.ofp_action_nw_addr.set_src(PUBLIC_IP))
+            tp_public_port = self.nat.get_router_port(flow_key)
+            fm.actions.append(of.ofp_action_tp_port.set_src(tp_public_port))
             fm.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
             self.connection.send(fm)
 
@@ -105,20 +130,34 @@ class ProtoRouter(object):
             fm_back.idle_timeout = 10
 
             # Filtro (Entrante)
-            fm_back.match.nw_src = ip_pkt.dstip
-            fm_back.match.nw_dst = ip_pkt.srcip
             fm_back.match.dl_type = 0x800  # IPv4
             fm_back.match.in_port = PUBLIC_PORT
+            fm_back.match.nw_proto = ip_pkt.protocol
+            fm_back.match.nw_src = ip_pkt.dstip
+            fm_back.match.nw_dst = PUBLIC_IP
+            fm_back.match.tp_src = tp_segment.dstport
+            fm_back.match.tp_dst = tp_public_port
 
             # Acción (Entrante)
             fm_back.actions.append(of.ofp_action_dl_addr.set_src(PRIVATE_MAC))
             fm_back.actions.append(of.ofp_action_dl_addr.set_dst(packet.src))
+
+            fm_back.actions.append(of.ofp_action_nw_addr.set_dst(ip_pkt.srcip))
+            fm_back.actions.append(of.ofp_action_tp_port.set_dst(tp_segment.srcport))
+
             fm_back.actions.append(of.ofp_action_output(port=in_port))
+
             self.connection.send(fm_back)
+
 
             # Reenviar paquete actual con MACs actualizadas (Los posteriores pasan por flujo)
             packet.src = PUBLIC_MAC
+
+            packet.payload.srcip = PUBLIC_IP # Agregamos la dirección IP del router al paquete
             packet.dst = mac_destino
+
+
+            packet.payload.payload.srcport = tp_public_port
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
             msg.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
@@ -127,6 +166,12 @@ class ProtoRouter(object):
 
         else:
             log_color(RED, f"NO MATCH: {ip_pkt.srcip} no pertenece a {PRIVATE_SUBNET}/{PRIVATE_MASK}")
+
+    def _handle_lost(self, event):
+        info = event.ofp.match
+        flow_key = info.nw_proto, info.nw_src, info.tp_src
+        self.nat.remove_entry(flow_key)
+        log_color(VIOLET, f"FLOW DESCONECTADO: {info.nw_proto} | {info.nw_src} | {info.tp_src}")
 
 
 def launch():
