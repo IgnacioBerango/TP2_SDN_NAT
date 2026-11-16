@@ -3,7 +3,7 @@ from pox.core import core                       # Main POX object
 import pox.openflow.libopenflow_01 as of        # OpenFlow 1.0 library
 from pox.lib.addresses import EthAddr, IPAddr   # Address types
 from pox.lib.packet.ethernet import ethernet
-from pox.ext.arp import ArpManager
+from arp import ArpManager
 
 log = core.getLogger()
 RED = "\033[31m"
