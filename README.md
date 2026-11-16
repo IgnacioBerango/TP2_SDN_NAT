@@ -1,5 +1,12 @@
 # TA-048 Redes - Trabajo Práctico 2: SDN / NAT
 
+## Integrantes - Grupo 11
+- Ezequiel Urbina - 112374
+- Mateo Requejo - 110109
+- Ignacio Berango - 111453
+- Elbio Irala - 109583
+- Carlos Eduardo Castillo - 108535
+
 ## Entorno de Trabajo y Ejecución
 
 ### Requisitos

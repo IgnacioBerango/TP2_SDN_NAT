@@ -70,22 +70,6 @@ def run():
     s1.cmd("sysctl -w net.ipv6.conf.default.disable_ipv6=1")
     s1.cmd("sysctl -w net.ipv6.conf.lo.disable_ipv6=1")
 
-    # TODO: Eliminar, pero es necesario para que haya conexión mientras los
-    # hosts no tienen ARP dinámico.
-    net.get('h1').setARP('200.0.0.254', '00:00:00:aa:aa:aa')
-
-    hosts_privados = []
-    for host in net.hosts:
-        if host.name != 'h1':
-            hosts_privados.append(host)
-
-    for host in hosts_privados:
-        host.setARP('192.168.1.254', '00:00:00:bb:bb:bb')
-
-        for otro in hosts_privados:
-            if otro != host:
-                host.setARP(otro.IP(), otro.MAC())
-
     CLI(net)
     net.stop()
 
