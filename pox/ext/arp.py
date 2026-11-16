@@ -69,30 +69,6 @@ class ArpManager(object):
 
         return release_events
 
-    def _send_arp_reply(self, arp_pkt, out_port, interface_ip, interface_mac):
-        reply = arp()
-        reply.opcode = arp.REPLY
-        reply.protosrc = interface_ip
-        reply.hwsrc = interface_mac
-        reply.protodst = arp_pkt.protosrc
-        reply.hwdst = arp_pkt.hwsrc
-
-        frame = ethernet()
-        frame.type = ethernet.ARP_TYPE
-        frame.src = interface_mac
-        frame.dst = arp_pkt.hwsrc
-        frame.payload = reply
-
-        msg = of.ofp_packet_out()
-        msg.data = frame.pack()
-        msg.actions.append(of.ofp_action_output(port=out_port))
-        self.connection.send(msg)
-        _log_color(
-            CYAN,
-            f"ARP RESPUESTA: {interface_ip} -> {arp_pkt.protosrc} | Puerto: {out_port}",
-        )
-        return []
-
     def resolve_mac(self, ip, event):
         """Devuelve (mac, puerto) o encola el evento mientras resuelve la IP."""
         if event is None:
@@ -117,6 +93,8 @@ class ArpManager(object):
 
     # ------------- Metodos privados -----------------------
 
+    # Logica principal de ARP
+
     def _learn_arp(self, ip, mac, in_port):
         """Punto de integración para registrar o actualizar un vecino ARP."""
         if ip == IPAddr("0.0.0.0") or ip in (PRIVATE_IP, PUBLIC_IP):
@@ -133,19 +111,30 @@ class ArpManager(object):
 
         return self._release_pending_events(ip)
 
-    def _lookup_mac_and_port(self, ip):
-        """Devuelve (mac, port) si la entrada existe y no expiró. None en caso contrario."""
-        interface_ip, _ = self._get_interface_for_ip(ip)
-        entry = self.table.get((interface_ip, ip))
-        if entry is None:
-            return None
-        mac, port, ts = entry
-        if time.time() - ts > ARP_ENTRY_TTL:
-            del self.table[(interface_ip, ip)]
-            _log_color(YELLOW, f"ARP EXPIRADO: {ip}")
-            return None
-        return mac, port
-    
+    def _send_arp_reply(self, arp_pkt, out_port, interface_ip, interface_mac):
+        reply = arp()
+        reply.opcode = arp.REPLY
+        reply.protosrc = interface_ip
+        reply.hwsrc = interface_mac
+        reply.protodst = arp_pkt.protosrc
+        reply.hwdst = arp_pkt.hwsrc
+
+        frame = ethernet()
+        frame.type = ethernet.ARP_TYPE
+        frame.src = interface_mac
+        frame.dst = arp_pkt.hwsrc
+        frame.payload = reply
+
+        msg = of.ofp_packet_out()
+        msg.data = frame.pack()
+        msg.actions.append(of.ofp_action_output(port=out_port))
+        self.connection.send(msg)
+        _log_color(
+            CYAN,
+            f"ARP RESPUESTA: {interface_ip} -> {arp_pkt.protosrc} | Puerto: {out_port}",
+        )
+        return []
+
     def _send_arp_request(self, ip):
         """Arma y envía un ARP Request por la interfaz que corresponde a la ip."""
         interface_ip, interface_mac = self._get_interface_for_ip(ip)
@@ -180,27 +169,47 @@ class ArpManager(object):
             f"ARP REQUEST: quién tiene {ip}? | Desde: {interface_ip} | Puertos: {out_ports}",
         )
 
-    def _get_private_ports(self):
-        """Puertos físicos del switch que NO son el público (para el request privado).
-        """
-        return [
-            p.port_no
-            for p in self.connection.features.ports
-            if p.port_no < of.OFPP_MAX and p.port_no != PUBLIC_PORT
+    def _forward_request(self, event, in_port):
+        private_ports = [
+            port
+            for port in self._get_private_ports()
+            if port != in_port
         ]
+        if not private_ports:
+            return
 
-    def _ip_is_for_private_host(self, ip, in_port):
-        """Devuelve True si la IP es de un host privado (no del NAT)."""
-        return in_port != PUBLIC_PORT and self._is_private_ip(ip) and ip != PRIVATE_IP
+        msg = of.ofp_packet_out(data=event.ofp)
+        for out_port in private_ports:
+            msg.actions.append(of.ofp_action_output(port=out_port))
+        self.connection.send(msg)
 
-    def _is_private_ip(self, ip):
-        return ip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK)
+        arp_pkt = event.parsed.payload
+        _log_color(
+            CYAN,
+            f"ARP REQUEST REENVIADO: {arp_pkt.protosrc} pregunta por "
+            f"{arp_pkt.protodst} | In Port: {in_port} | Out Ports: {private_ports}",
+        )
 
-    def _get_interface_for_ip(self, ip):
-        """Devuelve la IP y MAC del NAT que corresponden a la red de ip."""
-        if self._is_private_ip(ip):
-            return PRIVATE_IP, PRIVATE_MAC
-        return PUBLIC_IP, PUBLIC_MAC
+    def _forward_reply(self, event, in_port):
+        arp_pkt = event.parsed.payload
+        entry = self._lookup_mac_and_port(arp_pkt.protodst)
+        if entry is None:
+            _log_color(
+                RED,
+                f"[DROP] ARP reply para {arp_pkt.protodst}: "
+                "no está en la tabla ARP",
+            )
+            return
+
+        _, out_port = entry
+        msg = of.ofp_packet_out(data=event.ofp)
+        msg.actions.append(of.ofp_action_output(port=out_port))
+        self.connection.send(msg)
+        _log_color(
+            CYAN,
+            f"ARP REPLY ENTREGADO: {arp_pkt.protosrc} -> "
+            f"{arp_pkt.protodst} | In Port: {in_port} | Out Port: {out_port}",
+        )
 
     def _release_pending_events(self, ip):
         pending = self.pending.pop(ip, None)
@@ -238,48 +247,43 @@ class ArpManager(object):
             )
             del self.pending[ip]
 
-    def _forward_reply(self, event, in_port):
-        arp_pkt = event.parsed.payload
-        entry = self._lookup_mac_and_port(arp_pkt.protodst)
+    # Utilidad
+
+    def _lookup_mac_and_port(self, ip):
+        """Devuelve (mac, port) si la entrada existe y no expiró. None en caso contrario."""
+        interface_ip, _ = self._get_interface_for_ip(ip)
+        entry = self.table.get((interface_ip, ip))
         if entry is None:
-            _log_color(
-                RED,
-                f"[DROP] ARP reply para {arp_pkt.protodst}: "
-                "no está en la tabla ARP",
-            )
-            return
+            return None
+        mac, port, ts = entry
+        if time.time() - ts > ARP_ENTRY_TTL:
+            del self.table[(interface_ip, ip)]
+            _log_color(YELLOW, f"ARP EXPIRADO: {ip}")
+            return None
+        return mac, port
 
-        _, out_port = entry
-        msg = of.ofp_packet_out(data=event.ofp)
-        msg.actions.append(of.ofp_action_output(port=out_port))
-        self.connection.send(msg)
-        _log_color(
-            CYAN,
-            f"ARP REPLY ENTREGADO: {arp_pkt.protosrc} -> "
-            f"{arp_pkt.protodst} | In Port: {in_port} | Out Port: {out_port}",
-        )
-
-    def _forward_request(self, event, in_port):
-        private_ports = [
-            port
-            for port in self._get_private_ports()
-            if port != in_port
+    def _get_private_ports(self):
+        """Devuelve los puertos físicos privados del switch."""
+        return [
+            p.port_no
+            for p in self.connection.features.ports
+            if p.port_no < of.OFPP_MAX and p.port_no != PUBLIC_PORT
         ]
-        if not private_ports:
-            return
 
-        msg = of.ofp_packet_out(data=event.ofp)
-        for out_port in private_ports:
-            msg.actions.append(of.ofp_action_output(port=out_port))
-        self.connection.send(msg)
-
-        arp_pkt = event.parsed.payload
-        _log_color(
-            CYAN,
-            f"ARP REQUEST REENVIADO: {arp_pkt.protosrc} pregunta por "
-            f"{arp_pkt.protodst} | In Port: {in_port} | Out Ports: {private_ports}",
-        )
     def _get_interface_for_port(self, port):
         if port == PUBLIC_PORT:
             return PUBLIC_IP, PUBLIC_MAC
         return PRIVATE_IP, PRIVATE_MAC
+
+    def _get_interface_for_ip(self, ip):
+        """Devuelve la IP y MAC del NAT que corresponden a la red de ip."""
+        if self._is_private_ip(ip):
+            return PRIVATE_IP, PRIVATE_MAC
+        return PUBLIC_IP, PUBLIC_MAC
+
+    def _ip_is_for_private_host(self, ip, in_port):
+        """Devuelve True si la IP es de un host privado (no del NAT)."""
+        return in_port != PUBLIC_PORT and self._is_private_ip(ip) and ip != PRIVATE_IP
+
+    def _is_private_ip(self, ip):
+        return ip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK)
