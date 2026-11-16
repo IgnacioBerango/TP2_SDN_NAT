@@ -55,17 +55,17 @@ class ArpManager(object):
 
         if arp_pkt.opcode == arp.REPLY:
             if self._ip_is_for_private_host(arp_pkt.protodst, event.port):
-                self._forward_reply(arp_pkt, event.port)
+                self._forward_reply(event, event.port)
             return release_events
 
         if arp_pkt.opcode == arp.REQUEST:
-            interface_ip, interface_mac = self._get_interface_for_ip(arp_pkt.protodst)
+            interface_ip, interface_mac = self._get_interface_for_port(event.port)
 
             if arp_pkt.protodst == interface_ip:
                 self._send_arp_reply(arp_pkt, event.port, interface_ip, interface_mac)
 
             elif self._ip_is_for_private_host(arp_pkt.protodst, event.port):
-                self._forward_request(arp_pkt, event.port)
+                self._forward_request(event, event.port)
 
         return release_events
 
@@ -182,7 +182,6 @@ class ArpManager(object):
 
     def _get_private_ports(self):
         """Puertos físicos del switch que NO son el público (para el request privado).
-        TODO: validar con connection.features.ports de POX?.
         """
         return [
             p.port_no
@@ -240,7 +239,47 @@ class ArpManager(object):
             del self.pending[ip]
 
     def _forward_reply(self, event, in_port):
-        pass
+        arp_pkt = event.parsed.payload
+        entry = self._lookup_mac_and_port(arp_pkt.protodst)
+        if entry is None:
+            _log_color(
+                RED,
+                f"[DROP] ARP reply para {arp_pkt.protodst}: "
+                "no está en la tabla ARP",
+            )
+            return
+
+        _, out_port = entry
+        msg = of.ofp_packet_out(data=event.ofp)
+        msg.actions.append(of.ofp_action_output(port=out_port))
+        self.connection.send(msg)
+        _log_color(
+            CYAN,
+            f"ARP REPLY ENTREGADO: {arp_pkt.protosrc} -> "
+            f"{arp_pkt.protodst} | In Port: {in_port} | Out Port: {out_port}",
+        )
 
     def _forward_request(self, event, in_port):
-        pass
+        private_ports = [
+            port
+            for port in self._get_private_ports()
+            if port != in_port
+        ]
+        if not private_ports:
+            return
+
+        msg = of.ofp_packet_out(data=event.ofp)
+        for out_port in private_ports:
+            msg.actions.append(of.ofp_action_output(port=out_port))
+        self.connection.send(msg)
+
+        arp_pkt = event.parsed.payload
+        _log_color(
+            CYAN,
+            f"ARP REQUEST REENVIADO: {arp_pkt.protosrc} pregunta por "
+            f"{arp_pkt.protodst} | In Port: {in_port} | Out Ports: {private_ports}",
+        )
+    def _get_interface_for_port(self, port):
+        if port == PUBLIC_PORT:
+            return PUBLIC_IP, PUBLIC_MAC
+        return PRIVATE_IP, PRIVATE_MAC
