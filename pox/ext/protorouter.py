@@ -3,7 +3,7 @@ from pox.core import core                       # Main POX object
 import pox.openflow.libopenflow_01 as of        # OpenFlow 1.0 library
 from pox.lib.addresses import EthAddr, IPAddr   # Address types
 from pox.lib.packet.ethernet import ethernet
-from pox.lib.packet.arp import arp
+from arp import ArpManager
 
 log = core.getLogger()
 RED = "\033[31m"
@@ -25,21 +25,11 @@ PUBLIC_MAC = EthAddr("00:00:00:aa:aa:aa")   # MAC del router hacia la red públi
 PRIVATE_MAC = EthAddr("00:00:00:bb:bb:bb")  # MAC del router hacia la red privada
 PUBLIC_PORT = 1                             # Puerto del switch conectado a la red pública
 
-H1_MAC = EthAddr("00:00:00:00:00:01")       # MAC del host externo (TODO: resolver mediante ARP)
-
-# TODO: Cambiar cuando tengamos la tabla ARP dinámica.
-HOSTS_PRIVADOS = {
-    IPAddr("192.168.1.2"): (EthAddr("00:00:00:00:00:02"), 2),
-    IPAddr("192.168.1.3"): (EthAddr("00:00:00:00:00:03"), 3),
-    IPAddr("192.168.1.4"): (EthAddr("00:00:00:00:00:04"), 4),
-    IPAddr("192.168.1.5"): (EthAddr("00:00:00:00:00:05"), 5),
-}
-
 
 class ProtoRouter(object):
     def __init__(self, connection):
         self.connection = connection
-        self.arp_table = {} # (IP de interfaz del NAT, IP del vecino) -> (MAC del vecino, puerto).
+        self.arp_manager = ArpManager(connection)
         connection.addListeners(self)
 
     def _handle_PacketIn(self, event):
@@ -50,61 +40,10 @@ class ProtoRouter(object):
         if event.parsed.type == ethernet.IP_TYPE:
             self.handle_ip(event)
         elif event.parsed.type == ethernet.ARP_TYPE:
-            self.handle_arp(event)
+            for pending_event in self.arp_manager.handle_arp(event):
+                self.handle_ip(pending_event)
         else:
             log_color(YELLOW, "Paquete ignorado: protocolo distinto de IPv4 o ARP.")
-
-    def learn_arp(self, ip, mac, in_port):
-        """Punto de integración para registrar o actualizar un vecino ARP."""
-        if ip == IPAddr("0.0.0.0") or ip in (PRIVATE_IP, PUBLIC_IP):
-            return
-
-        interface_ip = PUBLIC_IP if in_port == PUBLIC_PORT else PRIVATE_IP
-        self.arp_table[(interface_ip, ip)] = (mac, in_port)
-        log_color(GREEN, f"ARP APRENDIDO: {ip} → {mac} | Interfaz: {interface_ip} | Puerto: {in_port}")
-
-    def handle_arp(self, event):
-        arp_pkt = event.parsed.payload
-        if not isinstance(arp_pkt, arp) or not arp_pkt.parsed:
-            log.warning("[DROP] Paquete ARP incompleto o no reconocido.")
-            return
-        if arp_pkt.hwtype != arp.HW_TYPE_ETHERNET or \
-                arp_pkt.prototype != arp.PROTO_TYPE_IP:
-            return
-
-        if arp_pkt.opcode == arp.REPLY:
-            self.learn_arp(arp_pkt.protosrc, arp_pkt.hwsrc, event.port)
-            return
-        if arp_pkt.opcode != arp.REQUEST:
-            return
-
-        if event.port == PUBLIC_PORT:
-            interface_ip, interface_mac = PUBLIC_IP, PUBLIC_MAC
-        else:
-            interface_ip, interface_mac = PRIVATE_IP, PRIVATE_MAC
-
-        # Solo anunciamos la IP propia del lado donde llegó la consulta.
-        if arp_pkt.protodst != interface_ip:
-            return
-
-        reply = arp()
-        reply.opcode = arp.REPLY
-        reply.protosrc = interface_ip
-        reply.hwsrc = interface_mac
-        reply.protodst = arp_pkt.protosrc
-        reply.hwdst = arp_pkt.hwsrc
-
-        frame = ethernet()
-        frame.type = ethernet.ARP_TYPE
-        frame.src = interface_mac
-        frame.dst = arp_pkt.hwsrc
-        frame.payload = reply
-
-        msg = of.ofp_packet_out()
-        msg.data = frame.pack()
-        msg.actions.append(of.ofp_action_output(port=event.port))
-        self.connection.send(msg)
-        log_color(CYAN, f"ARP RESPUESTA: {interface_ip} → {arp_pkt.protosrc} | Puerto: {event.port}")
 
     def handle_ip(self, event):
         packet = event.parsed
@@ -117,7 +56,10 @@ class ProtoRouter(object):
 
         if ip_pkt.srcip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK) and \
                 ip_pkt.dstip.inNetwork(PRIVATE_SUBNET, PRIVATE_MASK):
-            mac_destino, puerto_destino = HOSTS_PRIVADOS[ip_pkt.dstip]
+            entry = self.arp_manager.resolve_mac(ip_pkt.dstip, event)
+            if entry is None:
+                return
+            mac_destino, puerto_destino = entry
 
             fm = of.ofp_flow_mod()
             fm.match.dl_type = 0x800
@@ -135,18 +77,26 @@ class ProtoRouter(object):
 
             log_color(GREEN, f"MATCH: {ip_pkt.srcip} pertenece a la red privada {PRIVATE_SUBNET}/{PRIVATE_MASK}")
 
+            # Los flujos necesitan la MAC del destino: si no la conocemos, se
+            # pregunta por ARP y el paquete espera en pending.
+            entry = self.arp_manager.resolve_mac(ip_pkt.dstip, event)
+            if entry is None:
+                return
+            mac_destino, _ = entry
+
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
             fm.idle_timeout = 10
 
             # Filtro (Saliente)
             fm.match.nw_src = ip_pkt.srcip
+            fm.match.nw_dst = ip_pkt.dstip
             fm.match.dl_type = 0x800  # IPv4
             fm.match.in_port = in_port
 
             # Acción (Saliente)
             fm.actions.append(of.ofp_action_dl_addr.set_src(PUBLIC_MAC))
-            fm.actions.append(of.ofp_action_dl_addr.set_dst(H1_MAC))
+            fm.actions.append(of.ofp_action_dl_addr.set_dst(mac_destino))
             fm.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
             self.connection.send(fm)
 
@@ -168,11 +118,11 @@ class ProtoRouter(object):
 
             # Reenviar paquete actual con MACs actualizadas (Los posteriores pasan por flujo)
             packet.src = PUBLIC_MAC
-            packet.dst = H1_MAC
+            packet.dst = mac_destino
             msg = of.ofp_packet_out()
             msg.data = packet.pack()
             msg.actions.append(of.ofp_action_output(port=PUBLIC_PORT))
-            log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} → {ip_pkt.dstip} | MAC: {PUBLIC_MAC} → {H1_MAC} | Out Port: {PUBLIC_PORT}")
+            log_color(CYAN, f"ENVIANDO: {ip_pkt.srcip} → {ip_pkt.dstip} | MAC: {PUBLIC_MAC} → {mac_destino} | Out Port: {PUBLIC_PORT}")
             self.connection.send(msg)
 
         else:
