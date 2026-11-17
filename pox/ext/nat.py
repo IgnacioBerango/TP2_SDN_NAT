@@ -4,6 +4,8 @@ MAX_NUM_PORT = 65535
 class Nat(object):
     def __init__(self, ip_router):
         self.ip_router = ip_router
+        # (protocolo, IP privada, puerto privado, IP remota, puerto remoto)
+        # -> (IP pública, puerto público)
         self.table_out = {}
         self.total_ports = set(list(range(MIN_NUM_PORT, MAX_NUM_PORT+1)))
 
