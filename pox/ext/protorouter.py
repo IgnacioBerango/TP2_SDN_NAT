@@ -104,7 +104,7 @@ class ProtoRouter(object):
 
             # Instalar Flujo Saliente
             fm = of.ofp_flow_mod()
-            fm.idle_timeout = 10
+            fm.idle_timeout = 30
             fm.flags = of.OFPFF_SEND_FLOW_REM
 
             # Filtro (Saliente)
@@ -127,7 +127,7 @@ class ProtoRouter(object):
 
             # Instalar Flujo Entrante (para respuesta)
             fm_back = of.ofp_flow_mod()
-            fm_back.idle_timeout = 10
+            fm_back.idle_timeout = 30
 
             # Filtro (Entrante)
             fm_back.match.dl_type = 0x800  # IPv4
@@ -170,7 +170,22 @@ class ProtoRouter(object):
     def _handle_lost(self, event):
         info = event.ofp.match
         flow_key = info.nw_proto, info.nw_src, info.tp_src
-        self.nat.remove_entry(flow_key)
+        removed_port = self.nat.remove_entry(flow_key)
+
+        if removed_port is not None:
+            server_ipsrc = info.nw_dst
+            server_tpsrc = info.tp_dst
+
+            fm_end_back = of.ofp_flow_mod(command=of.OFPFC_DELETE)
+            fm_end_back.match.dl_type = 0x800  # IPv4
+            fm_end_back.match.in_port = PUBLIC_PORT
+            fm_end_back.match.nw_proto = info.nw_proto
+            fm_end_back.match.nw_src = server_ipsrc
+            fm_end_back.match.nw_dst = PUBLIC_IP
+            fm_end_back.match.tp_src = server_tpsrc
+            fm_end_back.match.tp_dst = removed_port
+            self.connection.send(fm_end_back)
+
         log_color(VIOLET, f"FLOW DESCONECTADO: {info.nw_proto} | {info.nw_src} | {info.tp_src}")
 
 
