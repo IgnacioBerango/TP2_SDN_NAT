@@ -72,4 +72,11 @@ sh ovs-ofctl dump-flows s1
 
 Deben verse vecinos ARP dinámicos y reglas NAT en ambos sentidos. Las reglas NAT deben expirar. Para probar conexiones nuevas, cerrar los `nc` y repetir UDP desde los servidores.
 
+También podemos visualizar el proceso de envío de mensajes ARP usando tcpdump en la interfaz pública y privada del switch:
+
+```text
+tcpdump -n -e -l -i s1-eth1 'arp or tcp or udp'
+tcpdump -n -e -l -i s1-eth2 'arp or tcp or udp'
+```
+
 **5.** Cambiar las IP de los hosts dentro de sus subredes y sus MAC en `topo.py`, y repetir la demostración usando la nueva IP de h1. Al reiniciar, consultar nuevamente los PID.
