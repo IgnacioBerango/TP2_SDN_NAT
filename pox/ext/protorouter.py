@@ -5,6 +5,7 @@ import pox.openflow.libopenflow_01 as of        # OpenFlow 1.0 library
 from pox.lib.addresses import EthAddr, IPAddr   # Address types
 from pox.lib.packet.ethernet import ethernet
 from arp import ArpManager
+import router_config as cfg
 
 log = core.getLogger()
 RED = "\033[31m"
@@ -19,13 +20,12 @@ def log_color(color, msg):
     log.info(f"{color}{msg}{RESET}")
 
 
-PRIVATE_SUBNET = IPAddr("192.168.1.0")      # Red interna
-PRIVATE_MASK = 24                           # Máscara de la red interna
-PRIVATE_IP = IPAddr("192.168.1.254")        # IP del router en la red privada
-PUBLIC_IP = IPAddr("200.0.0.254")           # IP del router en la red pública
-PUBLIC_MAC = EthAddr("00:00:00:aa:aa:aa")   # MAC del router hacia la red pública
-PRIVATE_MAC = EthAddr("00:00:00:bb:bb:bb")  # MAC del router hacia la red privada
-PUBLIC_PORT = 1                             # Puerto del switch conectado a la red pública
+PRIVATE_SUBNET = IPAddr(cfg.PRIVATE_SUBNET)
+PRIVATE_MASK = cfg.PRIVATE_MASK
+PUBLIC_IP = IPAddr(cfg.PUBLIC_IP)
+PUBLIC_MAC = EthAddr(cfg.PUBLIC_MAC)
+PRIVATE_MAC = EthAddr(cfg.PRIVATE_MAC)
+PUBLIC_PORT = cfg.PUBLIC_PORT
 
 
 class ProtoRouter(object):

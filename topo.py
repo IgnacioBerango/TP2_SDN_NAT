@@ -6,6 +6,7 @@ from mininet.node import RemoteController
 from mininet.cli import CLI
 from mininet.link import TCLink
 from mininet.log import setLogLevel
+from pox.ext.router_config import PUBLIC_IP as PUBLIC_DG, PRIVATE_IP as PRIVATE_DG
 
 
 #                                      Tráfico Saliente
@@ -32,17 +33,17 @@ class NATTopo(Topo):
     def build(self):
         s1 = self.addSwitch('s1')
 
-        h1 = self.addHost('h1', ip='200.0.0.1/24',
-                          mac='00:00:00:00:00:01', defaultRoute='via 200.0.0.254')
+        h1 = self.addHost('h1', ip='200.0.0.1/24', mac='00:00:00:00:00:01',
+                          defaultRoute='via ' + PUBLIC_DG)
 
         h2 = self.addHost('h2', ip='192.168.1.2/24', mac='00:00:00:00:00:02',
-                          defaultRoute='via 192.168.1.254')
+                          defaultRoute='via ' + PRIVATE_DG)
 
         h3 = self.addHost('h3', ip='192.168.1.3/24', mac='00:00:00:00:00:03',
-                          defaultRoute='via 192.168.1.254')
+                          defaultRoute='via ' + PRIVATE_DG)
 
         h4 = self.addHost('h4', ip='192.168.1.4/24', mac='00:00:00:00:00:04',
-                          defaultRoute='via 192.168.1.254')
+                          defaultRoute='via ' + PRIVATE_DG)
 
         self.addLink(h1, s1)
         self.addLink(h2, s1)

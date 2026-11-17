@@ -7,14 +7,16 @@ from pox.lib.packet.ethernet import ethernet
 from pox.lib.packet.arp import arp
 from pox.lib.recoco import Timer
 
-# TODO: crear archivo de configuracion para constantes.
-PRIVATE_SUBNET = IPAddr("192.168.1.0")
-PRIVATE_MASK = 24
-PRIVATE_IP = IPAddr("192.168.1.254")
-PUBLIC_IP = IPAddr("200.0.0.254")
-PRIVATE_MAC = EthAddr("00:00:00:bb:bb:bb")
-PUBLIC_MAC = EthAddr("00:00:00:aa:aa:aa")
-PUBLIC_PORT = 1
+import router_config as cfg
+
+PRIVATE_SUBNET = IPAddr(cfg.PRIVATE_SUBNET)
+PRIVATE_MASK = cfg.PRIVATE_MASK
+PRIVATE_IP = IPAddr(cfg.PRIVATE_IP)
+PUBLIC_IP = IPAddr(cfg.PUBLIC_IP)
+PRIVATE_MAC = EthAddr(cfg.PRIVATE_MAC)
+PUBLIC_MAC = EthAddr(cfg.PUBLIC_MAC)
+PUBLIC_PORT = cfg.PUBLIC_PORT
+
 ARP_ENTRY_TTL = 60
 ARP_REQUEST_TIMEOUT = 1
 ARP_MAX_RETRIES = 3
