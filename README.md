@@ -46,11 +46,10 @@ En otra terminal, ejecutar:
 **1.** Mantener POX y la topología iniciados como se indica arriba. Obtener los PID de los hosts:
 
 ```text
-sh ovs-vsctl show
 py [(h.name, h.pid) for h in net.hosts]
 ```
 
-**2.** Abrir seis pestañas. En cada una, ejecutar «Entrar al host» de la siguiente tabla, sustituyendo `PID_H1`, etc., por los números anteriores.
+**2.** Abrir varias pestañas. En cada una, ejecutar «Entrar al host» de la siguiente tabla, sustituyendo `PID_H1`, etc., por los números anteriores.
 
 | Pestaña | Entrar al host | TCP | UDP |
 | --- | --- | --- | --- |
@@ -71,6 +70,6 @@ h1 ip neigh show
 sh ovs-ofctl dump-flows s1
 ```
 
-Deben verse vecinos ARP dinámicos y reglas NAT en ambos sentidos. En las acciones salientes, verificar `mod_nw_src:200.0.0.254` y distintos `mod_tp_src`, aunque los clientes usan el mismo puerto privado `40000`. Las reglas NAT deben expirar. Para probar conexiones nuevas, cerrar los `nc` y repetir UDP desde los servidores.
+Deben verse vecinos ARP dinámicos y reglas NAT en ambos sentidos. Las reglas NAT deben expirar. Para probar conexiones nuevas, cerrar los `nc` y repetir UDP desde los servidores.
 
 **5.** Cambiar las IP de los hosts dentro de sus subredes y sus MAC en `topo.py`, y repetir la demostración usando la nueva IP de h1. Al reiniciar, consultar nuevamente los PID.
