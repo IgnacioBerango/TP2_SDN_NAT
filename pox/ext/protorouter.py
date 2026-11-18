@@ -96,7 +96,10 @@ class ProtoRouter(object):
                 return
             mac_destino, _ = entry
             
-            flow_key = (ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport)
+            flow_key = (
+                ip_pkt.protocol, ip_pkt.srcip, tp_segment.srcport,
+                ip_pkt.dstip, tp_segment.dstport,
+            )
             if flow_key not in self.nat:
                 was_created = self.nat.create_table_entry(flow_key)
                 if not was_created:
@@ -169,7 +172,10 @@ class ProtoRouter(object):
 
     def _handle_lost(self, event):
         info = event.ofp.match
-        flow_key = info.nw_proto, info.nw_src, info.tp_src
+        flow_key = (
+            info.nw_proto, info.nw_src, info.tp_src,
+            info.nw_dst, info.tp_dst,
+        )
         removed_port = self.nat.remove_entry(flow_key)
 
         if removed_port is not None:
@@ -186,7 +192,11 @@ class ProtoRouter(object):
             fm_end_back.match.tp_dst = removed_port
             self.connection.send(fm_end_back)
 
-        log_color(VIOLET, f"FLOW DESCONECTADO: {info.nw_proto} | {info.nw_src} | {info.tp_src}")
+        log_color(
+            VIOLET,
+            f"FLOW DESCONECTADO: {info.nw_proto} | "
+            f"{info.nw_src}:{info.tp_src} → {info.nw_dst}:{info.tp_dst}",
+        )
 
 
 def launch():
